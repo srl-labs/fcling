@@ -32,7 +32,7 @@ from fcli.report import excluded
 from fcli.reports import REGISTRY
 
 from .release_coverage import PARITY, SUPPORTED, release_key, release_line, table
-from .replay import load, reads_recordings, reads_state, recorded, recordings
+from .replay import READS, load, reads_recordings, reads_state, recorded, recordings
 from .test_release_matrix import PARAMS, PORTED
 
 # --------------------------------------------------------------------------- #
@@ -129,6 +129,20 @@ _SPINE = {
     f"{_V6_RIB}/rib-in-out/rib-out-post/route": "no IPv6 BGP routes",
 }
 _UNICAST_DESTINATIONS = "/tunnel-interface[name=*]/vxlan-interface[index=*]/bridge-table/unicast-destinations"
+_EVPN_ES = "/network-instance[name=default]/bgp-rib/afi-safi[afi-safi-name=evpn]/evpn/rib-in-out"
+_PBF_LAB = {
+    **_NO_IGP,
+    "/interface[name=lag*]": "no LAGs",
+    f"{_V6_RIB}/local-rib/route": "no IPv6 BGP routes",
+    f"{_V6_RIB}/rib-in-out/rib-out-post/route": "no IPv6 BGP routes",
+    "/network-instance[name=*]/static-routes": "the fw default route is on leaf3",
+    **{
+        f"{_EVPN_ES}/{rib}/{route}": "no ethernet segments"
+        for rib in ("rib-in-post", "rib-out-post")
+        for route in ("ethernet-ad-route", "ethernet-segment-route")
+    },
+    f"{_UNICAST_DESTINATIONS}/es-destination[esi=*]/vtep": "no ethernet segments",
+}
 SILENT = {
     "nvd-25-leaf1": _NOTHING_CONFIGURED,
     "nvd-25-spine1": {
@@ -147,6 +161,22 @@ SILENT = {
         f"{_UNICAST_DESTINATIONS}/destination": "no vxlan on a spine",
         f"{_UNICAST_DESTINATIONS}/es-destination[esi=*]/vtep": "no vxlan on a spine",
     },
+    # The PBF lab: a firewall behind one leaf, single-homed hosts, IPv4 only, no IGP.
+    "pbf-leaf1": _PBF_LAB,
+    "pbf-spine1": {
+        **_PBF_LAB,
+        **_SPINE,
+        "/network-instance[name=*]/next-hop-groups": "no static routes",
+        "/network-instance[name=*]/policy-forwarding": "no forwarding policies on a spine",
+        f"{_UNICAST_DESTINATIONS}/destination": "no vxlan on a spine",
+    },
+}
+
+#: Paths the engine streams that were added after a recording was made, and
+#: the recording that holds them: the older ones are not recorded again until
+#: their release is deployed again.
+NEWER_THAN_RECORDING = {
+    "/network-instance[name=*]/policy-forwarding": "26.7.2/pbf-leaf1",
 }
 
 
@@ -293,7 +323,24 @@ def test_streamed_paths_recorded(path: Path) -> None:
     plan = Plan([r for r in REGISTRY.values() if not r.hidden])
     want = {r.path for chunk in plan.chunks(MAX_SUBSCRIBED_PATHS) for r in chunk}
     have = {p for s in _data(path)["streams"] for p in s["paths"]}
+    if _data(path)["captured"] < _recorded_since():
+        have |= set(NEWER_THAN_RECORDING)
     assert want <= have, f"not recorded: {sorted(want - have)}; record again with python -m tests.capture"
+
+
+@cache
+def _recorded_since() -> str:
+    """When the newest of the recordings :data:`NEWER_THAN_RECORDING` names was captured:
+    those captured before it are excused what it holds, those captured since are not."""
+    return max(_data(READS / f"{name}.json.gz")["captured"] for name in NEWER_THAN_RECORDING.values())
+
+
+def test_newer_reads_are_recorded_somewhere() -> None:
+    """A read older recordings lack is in the one named for it, streamed and answered."""
+    for path, name in NEWER_THAN_RECORDING.items():
+        data = _data(READS / f"{name}.json.gz")
+        assert path in {p for s in data["streams"] for p in s["paths"]}, (path, name)
+        assert path not in _silent(data), (path, name)
 
 
 @pytest.mark.parametrize("path", reads_recordings(), ids=_id)

@@ -15,7 +15,8 @@ from typing import Any
 
 from ..checks import system_addresses
 from ..fabric import Fabric, out_of_band, parent
-from ..reports.layer2 import EthernetSegment, MacEntry, NeighborEntry
+from ..reports.layer2 import EthernetSegment, IrbInterface, MacEntry, NeighborEntry
+from ..reports.policy import PbfRule
 from ..reports.routing import Route
 from ..reports.services import Service
 
@@ -117,6 +118,20 @@ class Index:
             if self.services[(node, ni)].type == "mac-vrf":
                 return ni
         return ""
+
+    @cached_property
+    def irbs(self) -> dict[tuple[str, str], IrbInterface]:
+        """``(node, irb subinterface)`` -> its addresses and how it handles ARP/ND."""
+        return {(i.node, i.name): i for i in self.fabric.get("irb")}
+
+    @cached_property
+    def policies(self) -> dict[tuple[str, str, str], list[PbfRule]]:
+        """``(node, network-instance, subinterface)`` -> the PBF rules applied there, in order."""
+        out: dict[tuple[str, str, str], list[PbfRule]] = {}
+        for rule in self.fabric.get("pbf"):
+            for interface in rule.interfaces:
+                out.setdefault((rule.node, rule.ni, interface), []).append(rule)
+        return {k: sorted(v, key=lambda r: (r.policy, r.rule)) for k, v in out.items()}
 
     def ni_of(self, node: str, subinterface: str) -> list[str]:
         return [

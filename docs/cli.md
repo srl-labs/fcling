@@ -23,6 +23,7 @@ Every report is a command. It asks all selected nodes at once over gNMI and prin
 | `tunnel-table` | tunnels (VXLAN, LDP, SR-ISIS...) with next-hops, egress ports, labels | |
 | `fib-next-hops` | next-hops the forwarding table leaves out of hardware (`down-vni-conflict`, `failed`), with their network-instance, VTEP and VNI and the next-hop-groups they are in | |
 | `static-routes` | static routes and their next-hops | |
+| `pbf` | policy-based forwarding rules, the subinterfaces their policy is applied on, and where they steer to | |
 | `routing-pol` | routing policies statement by statement, and the sets they use | |
 | `mac` | bridge tables | |
 | `arp`, `nd` | IPv4 and IPv6 neighbour caches | |

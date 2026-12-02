@@ -29,7 +29,7 @@ lack, and `reads/` covers them.
 | 25.10.5 | | nvd25 `leaf1` |
 | 26.3.1 | 4l2s `l1`, `s1`; DCI `leaf1`, `dcgw1` | nvd25 `leaf1`, `spine1` |
 | 26.7.1 | 4l2s `l1`, `s1` | |
-| 26.7.2 | NVD `leaf1`, `spine1` | NVD `leaf1`, `spine1`; nvd25 `leaf1`, `spine1` |
+| 26.7.2 | NVD `leaf1`, `spine1` | NVD `leaf1`, `spine1`; nvd25 `leaf1`, `spine1`; pbf `leaf1`, `spine1` |
 | 26.10.1 | | NVD `leaf1`, `spine1` |
 
 No release before 25.3 is recorded. The BGP RIB layouts before 24.10 are not
@@ -82,6 +82,13 @@ so its copy (also used for 26.7.2 and 26.10.1) drops
 `nokia-validated-designs/validated-designs/3-stage-evpn-vxlan/build`. Recorded
 on 26.7.2 only. Unlike the NVD set it has a static route in the `mgmt`
 network-instance, so the static-route reads answer.
+
+**pbf** (`pbf-*`): three 7220 IXR-D3L leaves and two spines on 26.7.2, with
+policy-based forwarding steering host traffic through a steering IP-VRF to a
+firewall behind leaf3 (`~/github/pbf-lab`). It is the only recording with
+forwarding policies. The `policy-forwarding` read was added after the others
+were recorded: `NEWER_THAN_RECORDING` in `test_release_reads.py` excuses the
+recordings captured before it, until they are recorded again.
 
 ## Recording fcling's reads
 

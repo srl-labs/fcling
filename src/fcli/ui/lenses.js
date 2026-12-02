@@ -231,7 +231,7 @@ function pathOverlay(graph, hops) {
       nodes.add(h.peer);
       links.add(pair(h.node, h.peer));
     }
-    if (h.outcome === "ingress" || h.outcome === "delivered") {
+    if (h.outcome === "ingress" || h.outcome === "delivered" || h.outcome === "handed-off") {
       for (const c of clientsAt(graph, h.node, h.egress)) clients.add(c);
     }
     if (h.outcome === "tunnel" && owner.has(h.endpoint)) {
@@ -267,7 +267,14 @@ function PathSummary({ hops }) {
   const ends = hops.filter((h) => h.outcome === "delivered" || h.outcome === "handed-off" || h.outcome === "local-ip" || FAILED.has(h.outcome));
   const ok = ends.filter((h) => !FAILED.has(h.outcome));
   const bad = ends.filter((h) => FAILED.has(h.outcome));
+  // Forwarding policies the walk met: where they steered it, or why they could not.
+  const policies = hops.filter((h) => h.outcome === "steered" || h.outcome === "bypassed");
   return html`<div class="summary-line">
+    ${policies.map((h) =>
+      h.outcome === "steered"
+        ? html`<span class="outcome ok" title=${h.when ? `only traffic matching ${h.when}` : ""}>steered by <b>${h.policy}</b> on ${h.node} <span class="mono">${h.interface}</span> to <span class="mono">${h.next_hop}</span> in ${h.resumes_in}${h.when ? html` <span class="muted">if ${h.when}</span>` : ""}</span>`
+        : html`<span class="outcome bad" title="no route to its next-hop: the route table forwards it">${h.policy} on ${h.node} <b>bypassed</b> (${h.next_hop} unresolved in ${h.resumes_in})</span>`,
+    )}
     ${ok.map(
       (h) => html`<span class="outcome ok">${h.outcome} on <b>${h.node}</b>${h.egress ? html` <span class="mono">${h.egress}</span>` : ""}${h.mac ? html` <span class="mono muted">${h.mac}</span>` : ""}</span>`,
     )}
@@ -302,7 +309,7 @@ export function PathView({ query, go, graph, status, checks, at }) {
     </${Form}>
     <datalist id="fcli-nodes">${graph.nodes.map((n) => html`<option value=${n.name} />`)}</datalist>
     <datalist id="fcli-services">${services.map(([n, t]) => html`<option value=${n}>${t}</option>`)}</datalist>
-    ${!ready && html`<p class="muted">The path is read from the route and bridge tables; nothing is sent. From a host, it enters on each leaf it is attached to; ECMP branches, VXLAN tunnels and leaked routes are followed.</p>`}
+    ${!ready && html`<p class="muted">The path is read from the route and bridge tables; nothing is sent. From a host, it enters on each leaf it is attached to; ECMP branches, VXLAN tunnels, leaked routes and forwarding policies are followed.</p>`}
     <${Result} state=${state}>
       <${PathSummary} hops=${hops} />
       <div class="lens-map">

@@ -27,6 +27,19 @@ missing host route makes visible.
 A host as the source - its IP or MAC - adds an ingress hop on each node it
 is attached to: the port and segment it enters the fabric on.
 
+Policy-based forwarding applied on the subinterface a packet enters an
+instance on - the irb a host is routed through, a routed port, a fabric link -
+is applied before the route table: the first rule whose prefixes match the
+source and destination ``steers`` it, and the walk looks up the rule's next-hop
+in the instance the rule names, while the packet still goes to the
+destination: through a tunnel, the far end looks the destination up in the
+instance it decapsulates into. A rule that also matches on what addresses do
+not say - a protocol, a port, DSCP - steers some of the traffic: the rest is
+walked on, through the later rules and the route table. A rule whose next-hops
+resolve in no route is ``bypassed``, as SR Linux fails open. An irb sees only
+what it routes: a destination in its own subnet reaches its policy only when it
+proxies ARP (ND), so that the hosts send to it.
+
 Hops are numbered by node: the hop is the cables crossed to reach the node,
 the lookup the one made on it - hop 0 lookups 1 and 2 on the first node (a
 VRF, then the underlay to a VTEP), hop 1 lookup 1 on a spine, hop 2 lookups 1
@@ -35,6 +48,7 @@ and 2 where the far VTEP decapsulates and looks up again.
 
 from __future__ import annotations
 
+import ipaddress
 import re
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -43,6 +57,7 @@ from typing import Any, ClassVar
 from ..fabric import Fabric, parent
 from ..lens import Arg, LensError, lens
 from ..report import Column, Record
+from ..reports.policy import PbfRule
 from .common import Index, ip, mac
 
 MAX_HOPS = 16
@@ -65,6 +80,7 @@ class Hop(Record):
         "egress",
         "endpoint",
         "peer",
+        "policy",
     )
 
     #: The cables crossed to reach the node.
@@ -81,6 +97,9 @@ class Hop(Record):
     #: in :attr:`resumes_in`. ``leaked``: forwarded by :attr:`resumes_in`'s
     #: next-hops. ``bridged``: routed into an irb's subnet whose host the
     #: bridge table has from a VTEP: bridged on in :attr:`resumes_in`.
+    #: ``steered``: a forwarding policy sends it to :attr:`next_hop`, looked up
+    #: in :attr:`resumes_in`. ``bypassed``: the policy's rule matched, but none
+    #: of its next-hops resolve, so the route table forwards it.
     #: ``delivered``: attached here, out of :attr:`egress`, to :attr:`mac` where
     #: ARP/ND or the bridge table has it. ``no-neighbor``: attached, with no
     #: ARP/ND entry for it. ``handed-off``: out of a port with
@@ -110,6 +129,12 @@ class Hop(Record):
     #: the one a MAC is delivered on.
     esi: str = ""
     segment: str = ""
+    #: ``steered``, ``bypassed``: the forwarding policy and rule (``to-fw/10``),
+    #: the subinterface it is applied on, and what else the rule matches on that
+    #: the addresses do not settle: the traffic it steers is only that.
+    policy: str = ""
+    interface: str = ""
+    when: str = ""
 
 
 def _via(h: Hop) -> str:
@@ -123,6 +148,8 @@ def _then(h: Hop) -> str:
         return f"{h.peer} {h.peer_port}"
     if h.outcome in ("endpoint-reached", "leaked", "bridged"):
         return f"resume in {h.resumes_in}"
+    if h.outcome == "steered":
+        return f"{h.next_hop} in {h.resumes_in}"
     if h.mac:
         return h.mac
     if h.gateway:
@@ -143,6 +170,12 @@ _COLUMNS = (
     Column("vni", "vni"),
     Column("then", _then),
     Column("ES", lambda h: h.segment or h.esi),
+    Column(
+        "policy",
+        lambda h: " ".join(
+            filter(None, (h.policy, h.interface and f"on {h.interface}", h.when and f"if {h.when}"))
+        ),
+    ),
 )
 
 
@@ -167,6 +200,12 @@ class _Step:
     #: Chasing a tunnel endpoint: what to look up once there, when not the
     #: destination - the MAC a routed destination was bridged to.
     inner: Any = None
+    #: The subinterface the packet entered :attr:`ni` on, whose forwarding
+    #: policy applies first; ``""``: none applies (a tunnel, the node itself).
+    entered: str = ""
+    #: Looking up a forwarding policy's next-hop: the packet itself still goes
+    #: to the destination.
+    redirect: bool = False
 
     def next(
         self,
@@ -176,19 +215,23 @@ class _Step:
         seen: tuple[str, ...],
         resume: _Resume | None,
         inner: Any = None,
+        entered: str = "",
+        redirect: bool = False,
     ) -> _Step:
         """The lookup after this one: on this node the next lookup, on another the next hop."""
         hop, lookup = (self.hop, self.lookup + 1) if node == self.node else (self.hop + 1, 1)
         carried = (inner if inner is not None else self.inner) if resume is not None else None
-        return _Step(node, ni, address, self.depth + 1, hop, lookup, seen, resume, carried)
+        return _Step(node, ni, address, self.depth + 1, hop, lookup, seen, resume, carried, entered, redirect)
 
 
-def _peer_ni(index: Index, node: str, port: str, default: str) -> str:
-    """The instance a port is in on the far end of a cable."""
+def _peer_ni(index: Index, node: str, port: str, default: str) -> tuple[str, str]:
+    """The instance a port is in on the far end of a cable, and the subinterface it is in it by."""
     for (n, ni), s in index.services.items():
-        if n == node and any(parent(p.name) == port for p in s.ports):
-            return ni
-    return default
+        if n == node:
+            for p in s.ports:
+                if parent(p.name) == port:
+                    return ni, p.name
+    return default, ""
 
 
 def _resume(index: Index, node: str, resume: _Resume) -> str:
@@ -245,6 +288,8 @@ def _cable(index: Index, node: str, port: str) -> tuple[str, str] | None:
         "es",
         "es-dest",
         "ni",
+        "irb",
+        "pbf",
     ),
     record=Hop,
     args=[
@@ -277,8 +322,9 @@ def _walk(fabric: Fabric, source: str, destination: str, ni: str | None) -> Iter
     if not target:
         raise LensError(f"{destination!r} is neither an IP nor a MAC address")
     bridged = isinstance(target, str)
+    origin = _source_ip(index, source, target)
     pending: list[_Step] = []
-    for ingress, node, instance in _starts(index, fabric, source, ni, bridged):
+    for ingress, node, instance, entered in _starts(index, fabric, source, ni, bridged):
         if ingress is not None:
             yield ingress
         # The first lookup follows the ingress on the same node.
@@ -289,7 +335,7 @@ def _walk(fabric: Fabric, source: str, destination: str, ni: str | None) -> Iter
             for table in having[:1] or tables[:1] or [instance]:
                 pending.append(_Step(node, table, target, 1, lookup=first))
         else:
-            pending.append(_Step(node, instance, target, 1, lookup=first))
+            pending.append(_Step(node, instance, target, 1, lookup=first, entered=entered))
 
     made: set[tuple[Any, ...]] = set()
     while pending:
@@ -310,7 +356,16 @@ def _walk(fabric: Fabric, source: str, destination: str, ni: str | None) -> Iter
             continue
         # ECMP branches converge: a lookup already made is one answer, given once - and
         # chases of one tunnel endpoint from two nodes are one chase where they resume alike.
-        asked = (step.node, step.ni, str(step.address), _resumes(index, step.resume), step.inner)
+        policed = step.entered if (step.node, step.ni, step.entered) in index.policies else ""
+        asked = (
+            step.node,
+            step.ni,
+            str(step.address),
+            _resumes(index, step.resume),
+            step.inner,
+            policed,
+            step.redirect,
+        )
         if asked in made:
             continue
         made.add(asked)
@@ -318,15 +373,28 @@ def _walk(fabric: Fabric, source: str, destination: str, ni: str | None) -> Iter
         if isinstance(step.address, str):
             yield from _bridge(index, step, here, seen, pending)
         else:
-            yield from _route(index, step, here, seen, target, pending)
+            yield from _route(index, step, here, seen, target, origin, pending)
+
+
+def _source_ip(index: Index, source: str, target: Any) -> Any:
+    """The source address a forwarding policy matches on: the host's IP, or one ARP/ND binds its MAC to."""
+    address = ip(source)
+    if address is not None or isinstance(target, str):
+        return address
+    wanted = mac(source)
+    for b in index.bindings:
+        bound = ip(b.address)
+        if wanted and mac(b.mac) == wanted and bound is not None and bound.version == target.version:
+            return bound
+    return None
 
 
 def _starts(
     index: Index, fabric: Fabric, source: str, ni: str | None, bridged: bool
-) -> Iterator[tuple[Hop | None, str, str]]:
-    """Where the walk starts: ``(ingress hop or None, node, instance)``."""
+) -> Iterator[tuple[Hop | None, str, str, str]]:
+    """Where the walk starts: ``(ingress hop or None, node, instance, subinterface it enters it on)``."""
     if source in fabric.nodes:
-        yield None, source, ni or "default"
+        yield None, source, ni or "default", ""
         return
     source_mac = mac(source)
     source_ip = ip(source) if not source_mac else None
@@ -349,6 +417,15 @@ def _starts(
         service = index.services.get((node, bridge))
         routed = next(iter(service.linked), "") if service else ""
         instance = ni or (bridge if bridged else routed or bridge)
+        # Routed, it enters the instance over the irb of its bridge table.
+        irb = (
+            next(
+                (p.name for p in service.ports if p.kind == "irb" and p.peer_ni == instance),
+                "",
+            )
+            if service and instance != bridge
+            else ""
+        )
         found = True
         yield (
             Hop(
@@ -364,6 +441,7 @@ def _starts(
             ),
             node,
             instance,
+            irb,
         )
     if not found and source_ip is not None:
         # A host on a routed port has no bridge table: its ARP/ND entry places it.
@@ -383,6 +461,7 @@ def _starts(
                     ),
                     b.node,
                     instance,
+                    b.interface,
                 )
     if not found:
         raise LensError(f"no node has {source} attached: try a node name as the source")
@@ -435,8 +514,87 @@ def _bridge(
             pending.append(step.next(step.node, "default", address, seen, resume, step.address))
 
 
+def _routed_at(index: Index, node: str, interface: str, address: Any) -> bool:
+    """Whether a packet to *address* entering on *interface* is routed there, so its policy sees it.
+
+    An irb bridges what is in its own subnets, unless it proxies ARP (ND) for them.
+    """
+    irb = index.irbs.get((node, interface))
+    if irb is None:
+        return True
+    prefixes, settings = (irb.ipv4, irb.arp) if address.version == 4 else (irb.ipv6, irb.nd)
+    for a in prefixes:
+        try:
+            if address in ipaddress.ip_interface(a.prefix).network:
+                return settings.proxy
+        except ValueError:
+            continue
+    return True
+
+
+def _matches(rule: PbfRule, source: Any, destination: Any) -> tuple[bool, tuple[str, ...]]:
+    """Whether *rule* matches a packet by its addresses, and what else it must match that they do not say."""
+    if rule.family and rule.family != f"ipv{destination.version}":
+        return False, ()
+    unknown = list(rule.conditions)
+    for prefix, address, name in ((rule.source, source, "source"), (rule.destination, destination, "")):
+        if not prefix:
+            continue
+        if address is None:
+            unknown.append(f"{name or 'destination'} {prefix}")
+            continue
+        try:
+            if address not in ipaddress.ip_network(prefix, strict=False):
+                return False, ()
+        except (ValueError, TypeError):
+            return False, ()
+    return True, tuple(unknown)
+
+
+def _steer(
+    index: Index, step: _Step, here: dict[str, Any], seen: tuple[str, ...], source: Any, pending: list[_Step]
+) -> tuple[list[Hop], bool]:
+    """The forwarding policy on the subinterface the packet entered on: the hops of the rules
+    that match it, and whether one of them takes all of it - else the route table has the rest."""
+    rules = index.policies.get((step.node, step.ni, step.entered))
+    if not rules or step.redirect or not _routed_at(index, step.node, step.entered, step.address):
+        return [], False
+    hops: list[Hop] = []
+    for rule in rules:
+        matched, unknown = _matches(rule, source, step.address)
+        if not matched:
+            continue
+        tag: dict[str, Any] = {
+            "policy": f"{rule.policy}/{rule.rule}",
+            "interface": step.entered,
+            "when": ", ".join(unknown),
+            "resumes_in": rule.to_ni,
+        }
+        resolved = [
+            a
+            for a in (ip(nh) for nh in rule.next_hops)
+            if a is not None and index.lookup(step.node, rule.to_ni, a) is not None
+        ]
+        if not resolved:
+            # SR Linux fails open: with no route to the next-hop the rule forwards nothing.
+            hops.append(Hop(**here, outcome="bypassed", next_hop=", ".join(rule.next_hops), **tag))
+            continue
+        for address in resolved:
+            hops.append(Hop(**here, outcome="steered", next_hop=str(address), **tag))
+            pending.append(step.next(step.node, rule.to_ni, address, seen, None, redirect=True))
+        if not unknown:
+            return hops, True
+    return hops, False
+
+
 def _route(
-    index: Index, step: _Step, here: dict[str, Any], seen: tuple[str, ...], target: Any, pending: list[_Step]
+    index: Index,
+    step: _Step,
+    here: dict[str, Any],
+    seen: tuple[str, ...],
+    target: Any,
+    source: Any,
+    pending: list[_Step],
 ) -> Iterator[Hop]:
     address = step.address
     own = str(address) in index.loopbacks.get(step.node, set())
@@ -446,6 +604,10 @@ def _route(
         if instance:
             inner = step.inner if step.inner is not None else target
             pending.append(step.next(step.node, instance, inner, seen, None))
+        return
+    steered, settled = _steer(index, step, here, seen, source, pending)
+    yield from steered
+    if settled:
         return
     route = index.lookup(step.node, step.ni, address)
     if route is None:
@@ -460,7 +622,9 @@ def _route(
         return
     if route.leaked_from:
         yield Hop(**here, **matched, outcome="leaked", resumes_in=route.leaked_from)
-        pending.append(step.next(step.node, route.leaked_from, address, seen, step.resume))
+        pending.append(
+            step.next(step.node, route.leaked_from, address, seen, step.resume, redirect=step.redirect)
+        )
         return
     if route.type in _ATTACHED:
         yield from _delivered(index, step, here, matched, route, seen, pending)
@@ -484,9 +648,10 @@ def _route(
                     peer=peer,
                     peer_port=peer_port,
                 )
-                pending.append(
-                    step.next(peer, _peer_ni(index, peer, peer_port, step.ni), address, seen, step.resume)
-                )
+                peer_ni, entered = _peer_ni(index, peer, peer_port, step.ni)
+                # Steered to a next-hop, the packet is still for the destination: the peer looks that up.
+                onward = target if step.redirect and step.resume is None else address
+                pending.append(step.next(peer, peer_ni, onward, seen, step.resume, entered=entered))
                 continue
             # No fabric node behind the port: handed to whatever ARP/ND says the next-hop is.
             bound = next(
