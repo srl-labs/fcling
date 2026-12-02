@@ -894,3 +894,146 @@ def test_a_segment_is_listed_once_with_its_client_and_who_forwards_for_each_serv
     # Without an election read, the services with a port on the segment are still the ones it serves.
     (plain,) = build(full, layers=True)["layers"]["segments"]
     assert [s["name"] for s in plain["services"]] == ["macvrf-1"]
+
+
+# --------------------------------------------------------------------------- #
+# policy-based forwarding
+# --------------------------------------------------------------------------- #
+
+
+def _steering(proxy: bool = True, **rule: object) -> Fabric:
+    """Host A's leaf1 steers ipvrf-1 traffic into fw-steer (VNI 300), to a firewall behind leaf3."""
+    from fcli.reports.layer2 import IrbAddress, IrbInterface, NeighborSettings
+    from fcli.reports.policy import PbfRule
+    from fcli.reports.routing import Egress, RouteNextHop
+
+    records = lens_fabric.records()
+    records["irb"] = [
+        IrbInterface(
+            node=n,
+            name="irb0.1",
+            nis=("ipvrf-1", "macvrf-1"),
+            ipv4=(IrbAddress(prefix="10.1.1.1/24", anycast_gw=True),),
+            arp=NeighborSettings(proxy=proxy),
+        )
+        for n in LEAVES
+    ]
+    records["pbf"] = [
+        PbfRule(
+            **{
+                "node": "leaf1",
+                "ni": "ipvrf-1",
+                "policy": "to-fw",
+                "rule": 10,
+                "interfaces": ("irb0.1",),
+                "family": "ipv4",
+                "source": "10.1.1.0/24",
+                "destination": "10.1.1.0/24",
+                "to_ni": "fw-steer",
+                "next_hop": "10.9.9.1",
+                "next_hops": ("10.9.9.1",),
+                **rule,
+            }
+        )
+    ]
+    for node in LEAVES:
+        records["services"].append(Service(node=node, name="fw-steer", type="ip-vrf", oper="up", vnis=(300,)))
+    tunnel = Egress(kind="tunnel", tunnel="vxlan", value="10.0.0.3", vni=300)
+    records["ipv4-rib"] += [
+        Route(
+            node="leaf1",
+            ni="fw-steer",
+            prefix="10.9.9.0/24",
+            type="bgp-evpn",
+            active=True,
+            next_hops=(RouteNextHop(address="10.0.0.3", egress=(tunnel,)),),
+        ),
+        Route(
+            node="leaf3",
+            ni="fw-steer",
+            prefix="0.0.0.0/0",
+            type="static",
+            active=True,
+            next_hops=(
+                RouteNextHop(address="10.9.9.1", egress=(Egress(kind="interface", value="ethernet-1/9.0"),)),
+            ),
+        ),
+    ]
+    records["arp"].append(
+        NeighborEntry(
+            node="leaf3",
+            interface="ethernet-1/9.0",
+            nis=("fw-steer",),
+            address="10.9.9.1",
+            mac="FF:00:00:00:00:01",
+            origin="dynamic",
+        )
+    )
+    return Fabric.of(lens_fabric.NODES, records)
+
+
+def _walk(fabric_: Fabric, source: str = "10.1.1.10") -> list[tuple]:
+    run = LENSES["path"].run(fabric_, source=source, destination="10.1.1.20")
+    return [
+        (h.node, h.ni, h.address, h.outcome, h.policy, h.when, h.next_hop or h.endpoint or h.resumes_in)
+        for h in run
+        if h.node in ("leaf1", "leaf3") and h.outcome != "ingress"
+    ]
+
+
+def test_a_forwarding_policy_steers_the_destination_through_another_instance() -> None:
+    # The rule's next-hop is looked up in fw-steer; leaf3 decapsulates into fw-steer by its
+    # VNI and looks up the destination itself, which only the firewall routes.
+    assert _walk(_steering()) == [
+        ("leaf1", "ipvrf-1", "10.1.1.20", "steered", "to-fw/10", "", "10.9.9.1"),
+        ("leaf1", "fw-steer", "10.9.9.1", "tunnel", "", "", "10.0.0.3"),
+        ("leaf1", "default", "10.0.0.3", "forwarded", "", "", "192.168.0.0"),
+        ("leaf3", "default", "10.0.0.3", "endpoint-reached", "", "", "fw-steer"),
+        ("leaf3", "fw-steer", "10.1.1.20", "handed-off", "", "", "10.9.9.1"),
+    ]
+    (steered,) = [
+        h for h in LENSES["path"].run(_steering(), source="10.1.1.10", destination="10.1.1.20") if h.policy
+    ]
+    assert (steered.interface, steered.resumes_in) == ("irb0.1", "fw-steer")
+    # From its MAC, the source address the rule matches on is the one ARP binds it to.
+    assert _walk(_steering(), source=HOST_A)[0][3:5] == ("steered", "to-fw/10")
+
+
+def test_an_irb_without_proxy_arp_bridges_its_subnet_past_the_policy() -> None:
+    assert not [h for h in _walk(_steering(proxy=False)) if h[3] == "steered"]
+    # From the node itself the packet enters on no subinterface: no policy applies.
+    assert not [
+        h
+        for h in LENSES["path"].run(_steering(), source="leaf1", destination="10.1.1.20", ni="ipvrf-1")
+        if h.policy
+    ]
+
+
+def test_a_rule_the_addresses_do_not_settle_steers_some_traffic() -> None:
+    hops = _walk(_steering(conditions=("protocol=tcp",)))
+    assert hops[0] == ("leaf1", "ipvrf-1", "10.1.1.20", "steered", "to-fw/10", "protocol=tcp", "10.9.9.1")
+    # The rest is routed as before: to leaf3 in ipvrf-1, and the firewall's branch too.
+    assert ("leaf1", "ipvrf-1", "10.1.1.20", "tunnel", "", "", "10.0.0.3") in hops
+    assert ("leaf3", "fw-steer", "10.1.1.20", "handed-off", "", "", "10.9.9.1") in hops
+
+
+def test_a_rule_that_matches_neither_address_is_passed_over() -> None:
+    assert not [h for h in _walk(_steering(source="10.7.0.0/16")) if h[4]]
+    assert not [h for h in _walk(_steering(family="ipv6", source="", destination="")) if h[4]]
+
+
+def test_a_policy_whose_next_hop_does_not_resolve_is_bypassed() -> None:
+    # SR Linux fails open: the route table forwards the packet.
+    hops = _walk(_steering(next_hop="10.8.8.1", next_hops=("10.8.8.1",)))
+    assert hops[0] == ("leaf1", "ipvrf-1", "10.1.1.20", "bypassed", "to-fw/10", "", "10.8.8.1")
+    assert hops[1][3] == "tunnel"
+    assert not [h for h in hops if h[1] == "fw-steer"]
+
+
+def test_a_steering_path_reads_only_what_it_declares() -> None:
+    spec, full = LENSES["path"], _steering()
+    args = {"source": "10.1.1.10", "destination": "10.1.1.20"}
+    declared = dataclasses.replace(
+        full, records={r: v for r, v in full.records.items() if r in spec.requires}
+    )
+    assert spec.run(declared, **args) == spec.run(full, **args)

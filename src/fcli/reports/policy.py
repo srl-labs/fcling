@@ -6,7 +6,7 @@ from collections.abc import Callable, Iterator
 from typing import Any, ClassVar
 
 from ..gnmi.client import DataType
-from ..report import Column, NodeState, Read, Record, as_list, report
+from ..report import Column, NodeState, Read, Record, as_int, as_list, report
 
 
 class PolicyItem(Record):
@@ -101,4 +101,140 @@ def routing_pol(node: NodeState) -> Iterator[PolicyItem]:
         if policy.get("default-action"):
             yield PolicyItem(
                 node=node.name, kind="policy", name=name, entry="default", action=policy["default-action"]
+            )
+
+
+# --------------------------------------------------------------------------- #
+# pbf
+# --------------------------------------------------------------------------- #
+
+
+class PbfRule(Record):
+    """A policy-based forwarding rule, and the subinterfaces its policy is applied on.
+
+    What a lens needs to say where a packet is steered: the prefixes it
+    matches on, the instance and next-hops it forwards to. Anything else it
+    matches on - protocol, ports, DSCP, ICMP - is listed in :attr:`conditions`,
+    which a packet's addresses alone cannot settle.
+    """
+
+    key: ClassVar[tuple[str, ...]] = ("ni", "policy", "rule")
+    unordered: ClassVar[tuple[str, ...]] = ("interfaces",)
+
+    ni: str
+    policy: str
+    rule: int
+    type: str = ""
+    description: str = ""
+    #: The subinterfaces of :attr:`ni` the policy is applied on, on ingress.
+    interfaces: tuple[str, ...] = ()
+    #: ``ipv4``, ``ipv6``, or ``""`` for a rule that matches on neither.
+    family: str = ""
+    source: str = ""
+    destination: str = ""
+    #: ``protocol=tcp``, ``destination-port=443``...: what else the rule matches on.
+    conditions: tuple[str, ...] = ()
+    #: The instance the packet is forwarded in: :attr:`ni` unless the action names another.
+    to_ni: str = ""
+    next_hop: str = ""
+    next_hop_group: str = ""
+    #: The next-hop, or the next-hop-group's: the addresses the packet is steered to.
+    next_hops: tuple[str, ...] = ()
+    down_override: str = ""
+    #: TCAM entries programmed for the rule, over every forwarding complex; ``None``: not reported.
+    tcam_entries: int | None = None
+
+
+def _pbf_conditions(match: dict[str, Any]) -> tuple[str, ...]:
+    out = []
+    for family in ("ipv4", "ipv6"):
+        rest = {
+            k: v for k, v in (match.get(family) or {}).items() if k not in ("source-ip", "destination-ip")
+        }
+        out += flatten(rest)
+    out += flatten(match.get("transport") or {})
+    out += flatten({k: v for k, v in match.items() if k not in ("ipv4", "ipv6", "transport")})
+    return tuple(out)
+
+
+@report(
+    "pbf",
+    "Policy-based forwarding rules, and where they are applied",
+    record=PbfRule,
+    reads=[
+        Read("/network-instance[name=*]/policy-forwarding", DataType.ALL),
+        Read("/network-instance[name=*]/next-hop-groups", DataType.ALL),
+    ],
+    columns=[
+        Column("NI", "ni"),
+        Column("policy", "policy"),
+        Column("rule", "rule"),
+        Column("applied on", "interfaces"),
+        Column("source", "source"),
+        Column("destination", "destination"),
+        Column("and", "conditions"),
+        Column("to NI", "to_ni"),
+        Column("next-hop", lambda r: r.next_hop or (f"{r.next_hop_group}: {', '.join(r.next_hops)}")),
+        Column("tcam", "tcam_entries"),
+    ],
+    detail_columns=[Column("type", "type"), Column("description", "description")],
+)
+def pbf(node: NodeState) -> Iterator[PbfRule]:
+    groups = {
+        (str(m.keys.get("network-instance")), str(m.value.get("name"))): tuple(
+            str(nh["ip-address"])
+            for nh in as_list(m.value.get("nexthop"))
+            if isinstance(nh, dict) and nh.get("ip-address")
+        )
+        for m in node.tree.select("/network-instance/next-hop-groups/group")
+    }
+    applied: dict[tuple[str, str], list[str]] = {}
+    for m in node.tree.select("/network-instance/policy-forwarding/interface"):
+        value = m.value if isinstance(m.value, dict) else {}
+        name = value.get("subinterface")
+        policy = value.get("apply-forwarding-policy")
+        if name and policy:
+            applied.setdefault((str(m.keys.get("network-instance")), str(policy)), []).append(str(name))
+    for m in node.tree.select("/network-instance/policy-forwarding/policy"):
+        ni, policy = str(m.keys.get("network-instance")), m.value
+        if not isinstance(policy, dict):
+            continue
+        name = str(policy.get("policy-id") or "")
+        for rule in as_list(policy.get("rule")):
+            if not isinstance(rule, dict):
+                continue
+            match = rule.get("match") or {}
+            action = rule.get("action") or {}
+            family = next((f for f in ("ipv4", "ipv6") if f in match), "")
+            addresses = match.get(family) or {} if family else {}
+            to_ni = str(action.get("network-instance") or ni)
+            group = str(action.get("next-hop-group") or "")
+            next_hop = str(action.get("next-hop") or "")
+            tcam = [
+                as_int(f.get("tcam-entries"))
+                for f in as_list((rule.get("tcam-entries") or {}).get("forwarding-complex"))
+                if isinstance(f, dict)
+            ]
+            yield PbfRule(
+                node=node.name,
+                ni=ni,
+                policy=name,
+                rule=as_int(rule.get("sequence-id")) or 0,
+                type=str(policy.get("type") or ""),
+                description=str(rule.get("description") or ""),
+                interfaces=tuple(sorted(applied.get((ni, name), ()))),
+                family=family,
+                source=str((addresses.get("source-ip") or {}).get("prefix") or ""),
+                destination=str((addresses.get("destination-ip") or {}).get("prefix") or ""),
+                conditions=_pbf_conditions(match),
+                to_ni=to_ni,
+                next_hop=next_hop,
+                next_hop_group=group,
+                next_hops=(next_hop,)
+                if next_hop
+                else groups.get((to_ni, group), groups.get((ni, group), ())),
+                down_override=str(action.get("down-override") or ""),
+                tcam_entries=sum(t for t in tcam if t is not None)
+                if any(t is not None for t in tcam)
+                else None,
             )

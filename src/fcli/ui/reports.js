@@ -9,7 +9,7 @@ import { DataTable } from "./table.js";
 export const REPORT_GROUPS = [
   ["Platform", ["sys-info", "config-commits", "components", "resources", "transceivers"]],
   ["Interfaces", ["subif", "lag", "ifstats", "lldp"]],
-  ["Routing", ["bgp-peers", "ipv4-rib", "ipv6-rib", "static-routes", "routing-pol", "bfd", "isis", "ospf", "tunnel-table"]],
+  ["Routing", ["bgp-peers", "ipv4-rib", "ipv6-rib", "static-routes", "routing-pol", "pbf", "bfd", "isis", "ospf", "tunnel-table"]],
   ["Services", ["ni", "irb", "mac", "arp", "nd", "es", "es-dest", "vxlan"]],
 ];
 
@@ -31,6 +31,7 @@ export const REPORT_TITLES = {
   "ipv4-rib": "IPv4 Route Table",
   "ipv6-rib": "IPv6 Route Table",
   "static-routes": "Static Routes",
+  "pbf": "Policy-Based Forwarding",
   "routing-pol": "Routing Policies",
   bfd: "BFD Sessions",
   isis: "IS-IS",
